@@ -1,5 +1,5 @@
 // Package pocket talks to sibling Pocket apps: Pocket Photos (the person's
-// library, through its Immich routes) and Pocket Files. Same bearer-token API
+// library, through its library contract photos/v1) and Pocket Files. Same bearer-token API
 // everywhere; pictures travel as raw bytes.
 package pocket
 
@@ -16,6 +16,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	core "github.com/abjelosevic88/pocket-homelab-core/sdk"
 )
 
 // Client is a bearer-token JSON client for one Pocket app.
@@ -172,92 +174,51 @@ func (c *Client) JSON(ctx context.Context, method, path string, q url.Values, bo
 	return c.do(ctx, method, path, q, body, v)
 }
 
-// ---------------- Pocket Photos (Immich through it) ----------------
+// ---------------- Pocket Photos (its library contract, photos/v1) ----------------
 
-// Asset is a photo in the person's library.
-type Asset struct {
-	ID               string `json:"id"`
-	Type             string `json:"type"`
-	OriginalFileName string `json:"originalFileName"`
-	OriginalMimeType string `json:"originalMimeType"`
-	FileCreatedAt    string `json:"fileCreatedAt"`
-	LocalDateTime    string `json:"localDateTime"`
-	IsFavorite       bool   `json:"isFavorite"`
-	Width            int    `json:"width"`
-	Height           int    `json:"height"`
-	ExifInfo         *struct {
-		ExifImageWidth  int    `json:"exifImageWidth"`
-		ExifImageHeight int    `json:"exifImageHeight"`
-		Orientation     any    `json:"orientation"`
-		Make            string `json:"make"`
-		Model           string `json:"model"`
-		City            string `json:"city"`
-		Country         string `json:"country"`
-		Description     string `json:"description"`
-	} `json:"exifInfo,omitempty"`
-}
+// Asset is a photo in the person's library, in Pocket's shape (sdk/photos.go).
+type Asset = core.PhotoAsset
 
 // SearchPhotos lists pictures, newest first, or the best matches for a
-// description when query is set; cursor continues a listing. The body is
-// Immich's search with a filter object, as Pocket Photos' own gallery sends it.
+// description when query is set; cursor continues a listing.
 func (c *Client) SearchPhotos(ctx context.Context, query, cursor string, size int, favorites bool) ([]Asset, string, error) {
-	filter := map[string]any{"trashedAt": map[string]any{"eq": nil}, "type": map[string]any{"eq": "IMAGE"}}
+	q := core.PhotoQuery{Kind: "image", Limit: size, Cursor: cursor, Details: true}
 	if favorites {
-		filter["isFavorite"] = map[string]any{"eq": true}
+		yes := true
+		q.Favorite = &yes
 	}
-	body := map[string]any{"filter": filter, "size": size, "withExif": true}
-	path := "/api/v1/immich/search/metadata"
 	if query != "" {
-		path = "/api/v1/immich/search/smart"
-		body["query"] = query
-	} else {
-		filter["visibility"] = map[string]any{"eq": "timeline"}
-		body["orderBy"] = map[string]string{"field": "fileCreatedAt", "direction": "desc"}
-		if cursor != "" {
-			body["cursor"] = cursor
-		}
+		q.Text, q.Match = query, "smart"
 	}
-	var out struct {
-		Assets struct {
-			Items      []Asset `json:"items"`
-			NextCursor *string `json:"nextCursor"`
-			NextPage   *string `json:"nextPage"`
-		} `json:"assets"`
-	}
-	if err := c.do(ctx, http.MethodPost, path, nil, body, &out); err != nil {
+	var out core.PhotoPage
+	if err := c.do(ctx, http.MethodPost, core.PhotosSearchPath, nil, q, &out); err != nil {
 		return nil, "", err
 	}
-	next := ""
-	if out.Assets.NextCursor != nil {
-		next = *out.Assets.NextCursor
-	} else if out.Assets.NextPage != nil {
-		next = *out.Assets.NextPage
+	if out.Items == nil {
+		out.Items = []Asset{}
 	}
-	if out.Assets.Items == nil {
-		out.Assets.Items = []Asset{}
-	}
-	return out.Assets.Items, next, nil
+	return out.Items, out.Next, nil
 }
 
 // Asset returns one photo's details.
 func (c *Client) Asset(ctx context.Context, id string) (*Asset, error) {
 	var a Asset
-	if err := c.do(ctx, http.MethodGet, "/api/v1/immich/assets/"+url.PathEscape(id), nil, nil, &a); err != nil {
+	if err := c.do(ctx, http.MethodGet, core.PhotoAssetPath(id), nil, nil, &a); err != nil {
 		return nil, err
 	}
 	return &a, nil
 }
 
-// UploadPhoto adds a picture to the person's library as a new photo.
+// UploadPhoto adds a picture to the person's library as a new photo: the
+// dates first, then the file.
 func (c *Client) UploadPhoto(ctx context.Context, name, mime string, data []byte, created time.Time) (string, error) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	ts := created.UTC().Format(time.RFC3339)
-	for k, v := range map[string]string{"deviceAssetId": fmt.Sprintf("pocket-photolab-%s-%d", name, time.Now().UnixNano()), "deviceId": "pocket-photolab", "fileCreatedAt": ts, "fileModifiedAt": ts, "filename": name} {
-		_ = mw.WriteField(k, v)
-	}
+	_ = mw.WriteField("taken", ts)
+	_ = mw.WriteField("modified", ts)
 	h := make(textproto.MIMEHeader)
-	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="assetData"; filename=%q`, name))
+	h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename=%q`, name))
 	h.Set("Content-Type", mime)
 	fw, err := mw.CreatePart(h)
 	if err != nil {
@@ -269,22 +230,22 @@ func (c *Client) UploadPhoto(ctx context.Context, name, mime string, data []byte
 	if err := mw.Close(); err != nil {
 		return "", err
 	}
-	res, err := c.Do(ctx, http.MethodPost, "/api/v1/immich/assets", nil, &buf, mw.FormDataContentType())
+	res, err := c.Do(ctx, http.MethodPost, core.PhotosAssetsPath, nil, &buf, mw.FormDataContentType())
 	if err != nil {
 		return "", err
 	}
 	defer res.Body.Close()
-	var out struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	}
+	var out core.PhotoUploaded
 	_ = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&out)
 	return out.ID, nil
 }
 
-// Stack puts photos in one Immich stack, the first on top.
+// Stack puts photos in one stack, the first on top.
 func (c *Client) Stack(ctx context.Context, ids []string) error {
-	return c.do(ctx, http.MethodPost, "/api/v1/immich/stacks", nil, map[string]any{"assetIds": ids}, nil)
+	if len(ids) == 0 {
+		return nil
+	}
+	return c.do(ctx, http.MethodPost, core.PhotosStacksPath, nil, map[string]any{"ids": ids, "primary_id": ids[0]}, nil)
 }
 
 // ---------------- Pocket Files ----------------

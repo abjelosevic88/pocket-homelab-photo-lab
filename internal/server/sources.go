@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	core "github.com/abjelosevic88/pocket-homelab-core/sdk"
 	"github.com/go-chi/chi/v5"
 
 	"github.com/abjelosevic88/pocket-homelab-photo-lab/internal/imaging"
@@ -82,19 +83,16 @@ func (s *Server) handlePhotosSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	items := make([]photoItem, 0, len(assets))
 	for _, a := range assets {
-		if a.Type != "" && a.Type != "IMAGE" {
+		if a.IsVideo() {
 			continue
 		}
-		it := photoItem{ID: a.ID, Name: a.OriginalFileName, TakenAt: firstNonEmpty(a.LocalDateTime, a.FileCreatedAt), Width: a.Width, Height: a.Height, Mime: a.OriginalMimeType, Favorite: a.IsFavorite}
+		it := photoItem{ID: a.ID, Name: a.Name, TakenAt: firstNonEmpty(a.TakenAt, a.Taken), Width: a.Width, Height: a.Height, Mime: a.Mime, Favorite: a.Favorite}
 		if base := strings.TrimRight(s.cfg.BaseURL, "/"); base != "" && validAssetID(a.ID) {
 			it.ItemURL = base + "/open?photos=" + a.ID
 			it.ThumbURL = base + "/api/v1/sources/photos/" + a.ID + "/thumb"
 		}
-		if a.ExifInfo != nil {
-			if it.Width == 0 {
-				it.Width, it.Height = a.ExifInfo.ExifImageWidth, a.ExifInfo.ExifImageHeight
-			}
-			it.Place = strings.Trim(a.ExifInfo.City+", "+a.ExifInfo.Country, ", ")
+		if a.Place != nil {
+			it.Place = strings.Trim(a.Place.City+", "+a.Place.Country, ", ")
 		}
 		items = append(items, it)
 	}
@@ -132,7 +130,7 @@ func (s *Server) handlePhotoThumb(w http.ResponseWriter, r *http.Request) {
 		s.failUser(w, err, "photos")
 		return
 	}
-	res, err := c.client.Do(ctx, http.MethodGet, "/api/v1/immich/assets/"+id+"/thumbnail", url.Values{"size": {"thumbnail"}}, nil, "")
+	res, err := c.client.Do(ctx, http.MethodGet, core.PhotoThumbnailPath(id, core.PhotoThumbnail), nil, nil, "")
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, "Pocket Photos: "+err.Error())
 		return
@@ -144,15 +142,15 @@ func (s *Server) handlePhotoThumb(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, io.LimitReader(res.Body, 8<<20))
 }
 
-// fetchPhoto downloads a photo's original, or Immich's full-size JPEG when
+// fetchPhoto downloads a photo's original, or the library's full-size picture when
 // browsers can't open the original (HEIC, RAW).
 func (s *Server) fetchPhoto(ctx context.Context, c *siblingConn, id string) ([]byte, *pocket.Asset, error) {
 	a, err := c.client.Asset(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	if a.Type != "" && a.Type != "IMAGE" {
-		return nil, nil, &userErr{a.OriginalFileName + " is a video; the lab edits pictures"}
+	if a.IsVideo() {
+		return nil, nil, &userErr{a.Name + " is a video; the lab edits pictures"}
 	}
 	get := func(p string, q url.Values) ([]byte, error) {
 		res, err := c.client.Do(ctx, http.MethodGet, p, q, nil, "")
@@ -162,19 +160,18 @@ func (s *Server) fetchPhoto(ctx context.Context, c *siblingConn, id string) ([]b
 		defer res.Body.Close()
 		return io.ReadAll(io.LimitReader(res.Body, s.cfg.MaxUploadBytes+1))
 	}
-	base := "/api/v1/immich/assets/" + id
-	if imaging.Browser(a.OriginalMimeType) || a.OriginalMimeType == "image/tiff" || a.OriginalMimeType == "" {
-		data, err := get(base+"/original", nil)
+	if imaging.Browser(a.Mime) || a.Mime == "image/tiff" || a.Mime == "" {
+		data, err := get(core.PhotoOriginalPath(id), nil)
 		if err == nil && imaging.Sniff(data) != "" && imaging.Sniff(data) != "image/heic" {
 			return data, a, nil
 		}
 	}
-	for _, size := range []string{"fullsize", "preview"} {
-		if data, err := get(base+"/thumbnail", url.Values{"size": {size}}); err == nil && imaging.Sniff(data) != "" {
+	for _, size := range []string{core.PhotoFullsize, core.PhotoPreview} {
+		if data, err := get(core.PhotoThumbnailPath(id, size), nil); err == nil && imaging.Sniff(data) != "" {
 			return data, a, nil
 		}
 	}
-	return nil, nil, &userErr{a.OriginalFileName + ": Pocket Photos sent no picture the lab can open"}
+	return nil, nil, &userErr{a.Name + ": Pocket Photos sent no picture the lab can open"}
 }
 
 // handleImport brings pictures in from Pocket Photos ({"source":"photos",
@@ -250,16 +247,16 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			taken := strings.TrimSuffix(firstNonEmpty(a.LocalDateTime, a.FileCreatedAt), "Z")
+			taken := strings.TrimSuffix(firstNonEmpty(a.TakenAt, a.Taken), "Z")
 			if len(taken) > 19 {
 				taken = taken[:19]
 			}
 			camera := ""
-			if a.ExifInfo != nil {
-				camera = imaging.CameraName(a.ExifInfo.Make, a.ExifInfo.Model)
+			if a.Camera != nil {
+				camera = imaging.CameraName(a.Camera.Make, a.Camera.Model)
 			}
-			im, fresh, err := s.addImage(ctx, uid, newImage{data: data, name: a.OriginalFileName, source: "photos", sourceRef: id, takenAt: taken, camera: camera})
-			if e := keep(a.OriginalFileName, im, fresh, err); e != nil {
+			im, fresh, err := s.addImage(ctx, uid, newImage{data: data, name: a.Name, source: "photos", sourceRef: id, takenAt: taken, camera: camera})
+			if e := keep(a.Name, im, fresh, err); e != nil {
 				s.fail(w, e, "import")
 				return
 			}
@@ -484,7 +481,7 @@ func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			e.Target, openURL = id, c.public
-			// next to its original: an Immich stack with the edit on top
+			// next to its original: a stack with the edit on top
 			if st, _ := s.store.GetSettings(ctx, uid); st.StackPhotos && im != nil && im.Source == "photos" && validAssetID(im.SourceRef) && validAssetID(id) && id != im.SourceRef {
 				if err := c.client.Stack(ctx, []string{id, im.SourceRef}); err != nil {
 					stackErr = err.Error()
